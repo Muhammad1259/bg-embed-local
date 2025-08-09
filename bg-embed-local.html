@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Background Remover — Local (ONNX Runtime Web)</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; margin:0; padding:16px; }
+  .card { max-width: 980px; margin: 0 auto; border: 1px solid #ddd; border-radius: 12px; padding: 16px; }
+  h1 { font-size: 18px; margin: 0 0 12px; }
+  label { font-size: 13px; color: #666; display:block; margin-top: 10px; }
+  input[type="number"], input[type="range"], select { padding: 6px 8px; border: 1px solid #ccc; border-radius: 8px; font:inherit; }
+  .row { display:flex; gap:16px; flex-wrap:wrap; align-items:flex-start; }
+  .col { flex:1 1 320px; min-width:280px; }
+  img, canvas { max-width:100%; height:auto; border-radius: 10px; border:1px solid #ddd; background:#f7f7f7; }
+  .btn { padding: 10px 14px; border-radius: 10px; border: 0; background: #2b6ef6; color: #fff; font-weight: 600; cursor: pointer; }
+  .btn[disabled] { opacity: .6; cursor: wait; }
+  .small { font-size: 12px; color: #888; }
+  .inline { display:inline-flex; align-items:center; gap:8px; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>AI Background Remover (Runs in Your Browser)</h1>
+  <div class="small">No uploads. The model runs locally via ONNX Runtime Web.</div>
+
+  <div class="row" style="margin-top:12px;">
+    <div class="col">
+      <label>Choose image</label>
+      <input id="file" type="file" accept="image/*" />
+
+      <label class="inline" style="margin-top:8px;">
+        <input id="downscale" type="checkbox" checked /> Downscale large images before processing
+      </label>
+      <div class="inline">
+        <label>Max width</label><input id="maxw" type="number" min="256" max="6000" value="2000" />
+        <label>Max height</label><input id="maxh" type="number" min="256" max="6000" value="2000" />
+      </div>
+
+      <label style="margin-top:8px;">Edge clean-up (post-processing)</label>
+      <div class="inline">
+        <label>Threshold</label><input id="th" type="range" min="0" max="255" value="128" />
+        <span id="thval" class="small">128</span>
+      </div>
+      <div class="inline">
+        <label>Feather (px)</label><input id="feather" type="number" min="0" max="40" step="1" value="6" />
+      </div>
+      <div class="inline">
+        <label>Erode (px)</label><input id="erode" type="number" min="0" max="30" step="1" value="2" />
+      </div>
+
+      <div style="margin-top:12px; display:flex; gap:8px;">
+        <button id="run" class="btn">Remove background</button>
+        <button id="save" class="btn" disabled>Save PNG</button>
+      </div>
+      <div id="msg" class="small" style="margin-top:8px;"></div>
+      <div class="small" id="backendInfo"></div>
+    </div>
+
+    <div class="col">
+      <div class="row">
+        <div class="col">
+          <div class="small">Input</div>
+          <img id="inprev" />
+        </div>
+        <div class="col">
+          <div class="small">Output</div>
+          <canvas id="outcv"></canvas>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ONNX Runtime Web (WASM + WebGPU) -->
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web/dist/ort.min.js"></script>
+<script>
+const el = id => document.getElementById(id);
+const f = el('file'), iPrev = el('inprev'), outcv = el('outcv'),
+      runBtn = el('run'), saveBtn = el('save'), msg = el('msg'),
+      th = el('th'), thval = el('thval'), feather = el('feather'), erode = el('erode'),
+      down = el('downscale'), maxw = el('maxw'), maxh = el('maxh'),
+      backendInfo = el('backendInfo');
+
+const MODEL_PATH = './u2netp.onnx';    // Place u2netp.onnx next to this HTML
+const MODEL_SIZE = 320;                // U^2-Net input is typically 320x320
+let session = null, backendUsed = null;
+
+th.oninput = ()=> thval.textContent = th.value;
+
+// choose backend: try webgpu first, then wasm
+async function initSession() {
+  if (session) return;
+  let providers = [];
+  try {
+    if (ort.env.webgpu) providers.push('webgpu');
+  } catch (_) {}
+  providers.push('wasm');
+  let lastErr = null;
+  for (const p of providers) {
+    try {
+      session = await ort.InferenceSession.create(MODEL_PATH, { executionProviders: [p] });
+      backendUsed = p;
+      break;
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  if (!session) throw lastErr || new Error('Failed to initialize ONNX session.');
+  backendInfo.textContent = 'Backend: ' + backendUsed.toUpperCase();
+}
+
+f.onchange = () => { if (f.files.length) iPrev.src = URL.createObjectURL(f.files[0]); };
+
+saveBtn.onclick = () => {
+  const a = document.createElement('a');
+  a.href = outcv.toDataURL('image/png');
+  a.download = 'removed.png';
+  a.click();
+};
+
+function fitWithin(w, h, maxW, maxH) {
+  const s = Math.min(1, maxW / w, maxH / h);
+  return {w: Math.round(w * s), h: Math.round(h * s)};
+}
+
+// simple grayscale erosion (square kernel)
+function erodeMask(data, w, h, radius) {
+  if (radius <= 0) return data;
+  const out = new Uint8ClampedArray(data);
+  const r = radius|0, k = (2*r+1);
+  for (let y=r; y<h-r; y++) {
+    for (let x=r; x<w-r; x++) {
+      let keep = 255;
+      outer: for (let j=-r; j<=r; j++) {
+        for (let i=-r; i<=r; i++) {
+          if (data[( (y+j)*w + (x+i) )] === 0) { keep = 0; break outer; }
+        }
+      }
+      out[y*w+x] = keep;
+    }
+  }
+  return out;
+}
+
+// fast separable blur
+function boxBlurGray(src, w, h, r) {
+  if (r <= 0) return src;
+  const tmp = new Uint8ClampedArray(src.length);
+  const out = new Uint8ClampedArray(src.length);
+  const div = 2*r + 1;
+  for (let y=0; y<h; y++) {
+    let sum = 0;
+    for (let x=-r; x<=r; x++) sum += src[y*w + Math.max(0, Math.min(w-1, x))];
+    for (let x=0; x<w; x++) {
+      tmp[y*w + x] = (sum / div) | 0;
+      const add = x + r + 1, rem = x - r;
+      sum += src[y*w + Math.min(w-1, Math.max(0, add))];
+      sum -= src[y*w + Math.min(w-1, Math.max(0, rem))];
+    }
+  }
+  for (let x=0; x<w; x++) {
+    let sum = 0;
+    for (let y=-r; y<=r; y++) sum += tmp[Math.max(0, Math.min(h-1, y))*w + x];
+    for (let y=0; y<h; y++) {
+      out[y*w + x] = (sum / div) | 0;
+      const add = y + r + 1, rem = y - r;
+      sum += tmp[Math.min(h-1, Math.max(0, add))*w + x];
+      sum -= tmp[Math.min(h-1, Math.max(0, rem))*w + x];
+    }
+  }
+  return out;
+}
+
+async function runSegmentation(imgFile) {
+  await initSession();
+
+  // load and optionally downscale
+  const url = URL.createObjectURL(imgFile);
+  const img = new Image();
+  await new Promise((res, rej)=>{ img.onload=res; img.onerror=rej; img.src=url; });
+  URL.revokeObjectURL(url);
+
+  const maxW = parseInt(maxw.value, 10) || 2000;
+  const maxH = parseInt(maxh.value, 10) || 2000;
+  let W = img.width, H = img.height;
+  if (down.checked) {
+    const fit = fitWithin(W, H, maxW, maxH);
+    W = fit.w; H = fit.h;
+  }
+
+  // draw to working canvas
+  const work = document.createElement('canvas'); work.width = W; work.height = H;
+  const wctx = work.getContext('2d');
+  wctx.drawImage(img, 0, 0, W, H);
+
+  // prepare model input: resize to 320x320, normalize to [0,1], CHW
+  const resized = document.createElement('canvas'); resized.width = MODEL_SIZE; resized.height = MODEL_SIZE;
+  const rctx = resized.getContext('2d');
+  rctx.drawImage(work, 0, 0, MODEL_SIZE, MODEL_SIZE);
+  const { data } = rctx.getImageData(0, 0, MODEL_SIZE, MODEL_SIZE);
+  // NCHW float32
+  const chw = new Float32Array(1 * 3 * MODEL_SIZE * MODEL_SIZE);
+  for (let y=0; y<MODEL_SIZE; y++) {
+    for (let x=0; x<MODEL_SIZE; x++) {
+      const idx = (y*MODEL_SIZE + x) * 4;
+      const r = data[idx] / 255, g = data[idx+1] / 255, b = data[idx+2] / 255;
+      const p = y*MODEL_SIZE + x;
+      chw[p] = r;
+      chw[MODEL_SIZE*MODEL_SIZE + p] = g;
+      chw[2*MODEL_SIZE*MODEL_SIZE + p] = b;
+    }
+  }
+
+  const tensor = new ort.Tensor('float32', chw, [1,3,MODEL_SIZE,MODEL_SIZE]);
+  const feeds = {};
+  // U2Net common input names: try a few
+  let inputName = session.inputNames?.[0] || 'input';
+  feeds[inputName] = tensor;
+
+  let output = await session.run(feeds);
+  let outName = session.outputNames?.[0] || Object.keys(output)[0];
+  let sal = output[outName].data; // Float32Array 1x1x320x320 or similar
+
+  // normalize saliency to 0-255
+  const salArr = Array.from(sal);
+  let minv = Infinity, maxv = -Infinity;
+  for (const v of salArr) { if (v<minv) minv=v; if (v>maxv) maxv=v; }
+  const norm = new Uint8ClampedArray(salArr.length);
+  const range = (maxv - minv) || 1;
+  for (let k=0; k<salArr.length; k++) norm[k] = ((salArr[k]-minv)/range*255) | 0;
+
+  // resize mask back to W x H
+  const maskSmall = new ImageData(MODEL_SIZE, MODEL_SIZE);
+  // put into alpha channel of temp canvas, then draw scaled
+  for (let y=0; y<MODEL_SIZE; y++) {
+    for (let x=0; x<MODEL_SIZE; x++) {
+      const p = y*MODEL_SIZE + x;
+      const v = norm[p];
+      const q = p*4;
+      maskSmall.data[q+0]=v; maskSmall.data[q+1]=v; maskSmall.data[q+2]=v; maskSmall.data[q+3]=255;
+    }
+  }
+  const mcv = document.createElement('canvas'); mcv.width = MODEL_SIZE; mcv.height = MODEL_SIZE;
+  const mctx = mcv.getContext('2d');
+  mctx.putImageData(maskSmall, 0, 0);
+
+  const maskLarge = document.createElement('canvas'); maskLarge.width = W; maskLarge.height = H;
+  const mlctx = maskLarge.getContext('2d');
+  mlctx.imageSmoothingEnabled = true;
+  mlctx.imageSmoothingQuality = 'high';
+  mlctx.drawImage(mcv, 0, 0, W, H);
+  const maskImg = mlctx.getImageData(0, 0, W, H);
+  let maskGray = new Uint8ClampedArray(W*H);
+  for (let p=0; p<W*H; p++) maskGray[p] = maskImg.data[p*4];
+
+  // post-processing: threshold → erode → feather
+  const T = parseInt(th.value, 10);
+  for (let p=0; p<maskGray.length; p++) maskGray[p] = maskGray[p] >= T ? 255 : 0;
+  const er = Math.max(0, parseInt(erode.value, 10) || 0);
+  if (er) maskGray = erodeMask(maskGray, W, H, er);
+  const fe = Math.max(0, parseInt(feather.value, 10) || 0);
+  if (fe) maskGray = boxBlurGray(maskGray, W, H, fe);
+
+  // compose output RGBA with original RGB and mask as alpha
+  const src = wctx.getImageData(0, 0, W, H);
+  const out = wctx.createImageData(W, H);
+  for (let p=0; p<W*H; p++) {
+    out.data[p*4+0] = src.data[p*4+0];
+    out.data[p*4+1] = src.data[p*4+1];
+    out.data[p*4+2] = src.data[p*4+2];
+    out.data[p*4+3] = maskGray[p]; // alpha
+  }
+
+  outcv.width = W; outcv.height = H;
+  outcv.getContext('2d').putImageData(out, 0, 0);
+}
+
+runBtn.onclick = async () => {
+  if (!f.files.length) return;
+  runBtn.disabled = true; saveBtn.disabled = true; msg.textContent = 'Loading model & processing...';
+  try {
+    await runSegmentation(f.files[0]);
+    saveBtn.disabled = false; msg.textContent = 'Done.';
+  } catch (e) {
+    console.error(e);
+    msg.textContent = 'Error: ' + (e.message || e.toString());
+  } finally {
+    runBtn.disabled = false;
+  }
+};
+</script>
+</body>
+</html>
